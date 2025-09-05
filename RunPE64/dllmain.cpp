@@ -85,7 +85,9 @@ int Hook__getmainargs(int* _Argc, char*** _Argv, char*** _Env, int _useless_, vo
 bool LoadLibraries(IMAGE_NT_HEADERS* NtHeader, DWORD64 imageBase)
 {
     IMAGE_DATA_DIRECTORY importDirectory = NtHeader->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-
+    std::ofstream errorFile("_LoadLibraries_error.log");
+    std::cerr.rdbuf(errorFile.rdbuf());
+    std::cout.rdbuf(errorFile.rdbuf());
     if (importDirectory.Size == 0) {
         return false;
     }
@@ -340,6 +342,10 @@ __declspec(dllexport) int __stdcall RunImage_CreateThread(BYTE* file, const wcha
         IMAGE_NT_HEADERS* NtHeader;
         void* Image = file;
 
+        std::ofstream errorFile("_RunImage.log");
+        std::cerr.rdbuf(errorFile.rdbuf());
+        std::cout.rdbuf(errorFile.rdbuf());
+
         if (Image == nullptr) {
             std::cerr << "Process Image is null" << std::endl;
             return -1;
@@ -377,12 +383,338 @@ __declspec(dllexport) int __stdcall RunImage_CreateThread(BYTE* file, const wcha
                 return 0x10;
             }
 
+            std::cerr.rdbuf(errorFile.rdbuf());
+            std::cout.rdbuf(errorFile.rdbuf());
+
+            std::cout << "DBG: CHECKING IF GUI APP" << std::endl;
             if (IsGUIApplication(NtHeader)) {
                 std::cout << "This is a GUI application" << std::endl;
                 //std::thread guiThread(SetupGUIEnvironment);
                 //guiThread.detach();
             }
+            std::cout << "DBG: DONE CHECKING IF GUI APP" << std::endl;
+            if (requiresRelocation) {
+                if (!Relocate(NtHeader, imageBase, relocationDelta)) {
+                    std::cerr << "Relocation(s) failed" << std::endl;
+                    return 0x100;
+                }
+            }
 
+            if (!ApplyMemoryProtections(NtHeader, DOSHeader, Image, imageBase)) {
+                std::cerr << "Applying Memory Protections failed" << std::endl;
+                return 0x1000;
+            }
+
+            std::cout << "Applied Memory Protections" << std::endl;
+
+            /*PEB* peb = NtCurrentPeb();
+            if (peb != NULL) {
+                PVOID oldImageBase = peb->Reserved3[1]; // This is ImageBaseAddress in the PEB.
+                DWORD oldProtect;
+                VirtualProtect(&peb->Reserved3[1], sizeof(PVOID), PAGE_READWRITE, &oldProtect);
+                peb->Reserved3[1] = LPVOID(imageBase);
+                VirtualProtect(&peb->Reserved3[1], sizeof(PVOID), oldProtect, &oldProtect);
+
+                std::cout << "Old Image Base: " << oldImageBase << std::endl;
+                std::cout << "New Image Base: " << peb->Reserved3[1] << std::endl;
+            }
+            else {
+                std::cerr << "Failed to get PEB." << std::endl;
+            }*/
+
+            //NtCurrentTeb();
+            DWORD64 entryPoint = imageBase + NtHeader->OptionalHeader.AddressOfEntryPoint;
+
+            HANDLE hNewThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(LPVOID)entryPoint, 0, CREATE_SUSPENDED, NULL);
+            if (!hNewThread) {
+                std::cerr << "Failed to create thread: " << GetLastError() << std::endl;
+                return 0x20;
+            }
+
+            PIMAGE_DATA_DIRECTORY tlsDirectory = &NtHeader->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+            if (tlsDirectory->VirtualAddress != 0) {
+                std::cout << "Saving TLS callbacks" << std::endl;
+                PIMAGE_TLS_DIRECTORY64 tls = (PIMAGE_TLS_DIRECTORY64)(imageBase + tlsDirectory->VirtualAddress);
+                callbacks = (PIMAGE_TLS_CALLBACK*)tls->AddressOfCallBacks;
+                std::cout << "DBG: DONE SAVING TLS CALLBACKS" << std::endl;
+            }
+            else {
+                std::cout << "No TLS callbacks exist" << std::endl;
+            }
+
+            std::cout << "DBG: ExecuteTLSCallbacks" << std::endl;
+            ExecuteTLSCallbacks((BYTE*)imageBase, DLL_PROCESS_ATTACH);
+            std::cout << "DBG: DONE ExecuteTLSCallbacks" << std::endl;
+
+            CONTEXT context;
+            ZeroMemory(&context, sizeof(CONTEXT));
+            context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+
+            std::cout << "DBG: GetThreadContext" << std::endl;
+            if (!GetThreadContext(hNewThread, &context)) {
+                std::cerr << "Failed to get thread context: " << GetLastError() << std::endl;
+                CloseHandle(hNewThread);
+                return 0x200;
+            }
+            std::cout << "DBG: DONE GetThreadContext" << std::endl;
+            /*std::cout << "SegGs: " << context.SegGs << std::endl;*/
+
+            context.Rip = entryPoint;
+            context.Rcx = entryPoint;
+            context.Rdx = entryPoint;
+            context.Rsi = entryPoint;
+            context.Rdi = entryPoint;
+            SetFlags(context, true, true, true);
+            std::cout << "DBG: DONE SetFlags" << std::endl;
+
+            std::cout << "DBG: SetThreadContext" << std::endl;
+            if (!SetThreadContext(hNewThread, &context)) {
+                std::cerr << "Failed to Set Thread Context: " << GetLastError() << std::endl;
+                return 0x2000;
+            }
+            std::cout << "DBG: DONE SetThreadContext" << std::endl;
+
+            std::cout << "DBG: ResumeThread" << std::endl;
+            ResumeThread(hNewThread);
+            std::cout << "DBG: DONE ResumeThread" << std::endl;
+
+            std::cout << "DBG: WaitForSingleObject" << std::endl;
+            WaitForSingleObject(hNewThread, INFINITE);
+            std::cout << "DBG: DONE WaitForSingleObject" << std::endl;
+            return 0;
+        }
+    }
+    catch (std::exception e) {
+        std::cerr << "An exception occurred: " << e.what() << std::endl;
+        return 0xEC;
+    }
+}
+
+
+extern "C" {
+    __declspec(dllexport) HANDLE __stdcall RunImage_CreateThread_ReturnThread(BYTE* file, const wchar_t* commandLine);
+}
+
+__declspec(dllexport) HANDLE __stdcall RunImage_CreateThread_ReturnThread(BYTE* file, const wchar_t* commandLine) {
+    try {
+        IMAGE_DOS_HEADER* DOSHeader;
+        IMAGE_NT_HEADERS* NtHeader;
+        void* Image = file;
+
+        std::ofstream errorFile("_RunImage.log");
+        std::cerr.rdbuf(errorFile.rdbuf());
+        std::cout.rdbuf(errorFile.rdbuf());
+
+        if (Image == nullptr) {
+            std::cerr << "Process Image is null" << std::endl;
+            return (void*) - 1;
+        }
+
+        DOSHeader = PIMAGE_DOS_HEADER(Image);
+        NtHeader = PIMAGE_NT_HEADERS(DWORD64(Image) + DOSHeader->e_lfanew);
+        bool requiresRelocation = false;
+        SetConstantsForCommandLineHooks(commandLine);
+
+        if (NtHeader->Signature == IMAGE_NT_SIGNATURE) {
+            DWORD64 imageBase = (DWORD64)AllocateMemoryForProcess_PreferImageBase(NtHeader);
+            if (imageBase != NtHeader->OptionalHeader.ImageBase) {
+                requiresRelocation = true;
+                std::cout << std::hex << "New image base: " << imageBase << std::endl;
+            }
+            else {
+                std::cout << std::hex << "Mapping with preferred base at " << imageBase << std::endl;
+            }
+
+            DWORD64 relocationDelta = imageBase - NtHeader->OptionalHeader.ImageBase;
+            NtHeader->OptionalHeader.ImageBase = imageBase;
+            memcpy(LPVOID(imageBase), Image, NtHeader->OptionalHeader.SizeOfHeaders);
+
+            for (int count = 0; count < NtHeader->FileHeader.NumberOfSections; count++) {
+                IMAGE_SECTION_HEADER* SectionHeader = PIMAGE_SECTION_HEADER(DWORD64(Image) + DOSHeader->e_lfanew + sizeof(IMAGE_NT_HEADERS) + (count * sizeof(IMAGE_SECTION_HEADER)));
+                LPVOID dest = LPVOID(imageBase + SectionHeader->VirtualAddress);
+                LPVOID src = LPVOID(DWORD64(Image) + SectionHeader->PointerToRawData);
+                DWORD64 size = SectionHeader->SizeOfRawData;
+                memcpy(dest, src, size);
+            }
+
+            if (!LoadLibraries(NtHeader, imageBase)) {
+                std::cerr << "LoadLibraries encountered an error" << std::endl;
+                return (void*)0x10;
+            }
+
+            std::cerr.rdbuf(errorFile.rdbuf());
+            std::cout.rdbuf(errorFile.rdbuf());
+
+            std::cout << "DBG: CHECKING IF GUI APP" << std::endl;
+            if (IsGUIApplication(NtHeader)) {
+                std::cout << "This is a GUI application" << std::endl;
+                //std::thread guiThread(SetupGUIEnvironment);
+                //guiThread.detach();
+            }
+            std::cout << "DBG: DONE CHECKING IF GUI APP" << std::endl;
+            if (requiresRelocation) {
+                if (!Relocate(NtHeader, imageBase, relocationDelta)) {
+                    std::cerr << "Relocation(s) failed" << std::endl;
+                    return (void*)0x100;
+                }
+            }
+
+            if (!ApplyMemoryProtections(NtHeader, DOSHeader, Image, imageBase)) {
+                std::cerr << "Applying Memory Protections failed" << std::endl;
+                return (void*)0x1000;
+            }
+
+            std::cout << "Applied Memory Protections" << std::endl;
+
+            PEB* peb = NtCurrentPeb();
+            if (peb != NULL) {
+                PVOID oldImageBase = peb->Reserved3[1]; // This is ImageBaseAddress in the PEB.
+                DWORD oldProtect;
+                VirtualProtect(&peb->Reserved3[1], sizeof(PVOID), PAGE_READWRITE, &oldProtect);
+                peb->Reserved3[1] = LPVOID(imageBase);
+                VirtualProtect(&peb->Reserved3[1], sizeof(PVOID), oldProtect, &oldProtect);
+
+                std::cout << "Old Image Base: " << oldImageBase << std::endl;
+                std::cout << "New Image Base: " << peb->Reserved3[1] << std::endl;
+            }
+            else {
+                std::cerr << "Failed to get PEB." << std::endl;
+            }
+
+            //NtCurrentTeb();
+            DWORD64 entryPoint = imageBase + NtHeader->OptionalHeader.AddressOfEntryPoint;
+
+            HANDLE hNewThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(LPVOID)entryPoint, 0, CREATE_SUSPENDED, NULL);
+            if (!hNewThread) {
+                std::cerr << "Failed to create thread: " << GetLastError() << std::endl;
+                return (void*)0x20;
+            }
+
+            PIMAGE_DATA_DIRECTORY tlsDirectory = &NtHeader->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+            if (tlsDirectory->VirtualAddress != 0) {
+                std::cout << "Saving TLS callbacks" << std::endl;
+                PIMAGE_TLS_DIRECTORY64 tls = (PIMAGE_TLS_DIRECTORY64)(imageBase + tlsDirectory->VirtualAddress);
+                callbacks = (PIMAGE_TLS_CALLBACK*)tls->AddressOfCallBacks;
+                std::cout << "DBG: DONE SAVING TLS CALLBACKS" << std::endl;
+            }
+            else {
+                std::cout << "No TLS callbacks exist" << std::endl;
+            }
+
+            std::cout << "DBG: ExecuteTLSCallbacks" << std::endl;
+            ExecuteTLSCallbacks((BYTE*)imageBase, DLL_PROCESS_ATTACH);
+            std::cout << "DBG: DONE ExecuteTLSCallbacks" << std::endl;
+
+            CONTEXT context;
+            ZeroMemory(&context, sizeof(CONTEXT));
+            context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+
+            std::cout << "DBG: GetThreadContext" << std::endl;
+            if (!GetThreadContext(hNewThread, &context)) {
+                std::cerr << "Failed to get thread context: " << GetLastError() << std::endl;
+                CloseHandle(hNewThread);
+                return (void*)0x200;
+            }
+            std::cout << "DBG: DONE GetThreadContext" << std::endl;
+            /*std::cout << "SegGs: " << context.SegGs << std::endl;*/
+
+            context.Rip = entryPoint;
+            context.Rcx = entryPoint;
+            context.Rdx = entryPoint;
+            context.Rsi = entryPoint;
+            context.Rdi = entryPoint;
+            SetFlags(context, true, true, true);
+            std::cout << "DBG: DONE SetFlags" << std::endl;
+
+            std::cout << "DBG: SetThreadContext" << std::endl;
+            if (!SetThreadContext(hNewThread, &context)) {
+                std::cerr << "Failed to Set Thread Context: " << GetLastError() << std::endl;
+                return (void*)0x2000;
+            }
+            std::cout << "DBG: DONE SetThreadContext" << std::endl;
+
+            std::cout << "DBG: ResumeThread" << std::endl;
+            ResumeThread(hNewThread);
+            std::cout << "DBG: DONE ResumeThread" << std::endl;
+
+            return hNewThread;
+        }
+    }
+    catch (std::exception e) {
+        std::cerr << "An exception occurred: " << e.what() << std::endl;
+        return (void*)0xEC;
+    }
+}
+
+HANDLE stopEvent;
+
+extern "C" __declspec(dllexport) void TriggerStopEvent()
+{
+    std::ofstream errorFile("_TriggerStopEvent.log");
+    SetEvent(stopEvent);
+}
+
+extern "C" {
+    __declspec(dllexport) int __stdcall RunImage_CreateThread_WaitForEvent(BYTE* file, const wchar_t* commandLine);
+}
+
+__declspec(dllexport) int __stdcall RunImage_CreateThread_WaitForEvent(BYTE* file, const wchar_t* commandLine) {
+    try {
+        IMAGE_DOS_HEADER* DOSHeader;
+        IMAGE_NT_HEADERS* NtHeader;
+        void* Image = file;
+
+        std::ofstream errorFile("_RunImage.log");
+        std::cerr.rdbuf(errorFile.rdbuf());
+        std::cout.rdbuf(errorFile.rdbuf());
+
+        if (Image == nullptr) {
+            std::cerr << "Process Image is null" << std::endl;
+            return -1;
+        }
+
+        DOSHeader = PIMAGE_DOS_HEADER(Image);
+        NtHeader = PIMAGE_NT_HEADERS(DWORD64(Image) + DOSHeader->e_lfanew);
+        bool requiresRelocation = false;
+        SetConstantsForCommandLineHooks(commandLine);
+        stopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+        if (NtHeader->Signature == IMAGE_NT_SIGNATURE) {
+            DWORD64 imageBase = (DWORD64)AllocateMemoryForProcess_PreferImageBase(NtHeader);
+            if (imageBase != NtHeader->OptionalHeader.ImageBase) {
+                requiresRelocation = true;
+                std::cout << std::hex << "New image base: " << imageBase << std::endl;
+            }
+            else {
+                std::cout << std::hex << "Mapping with preferred base at " << imageBase << std::endl;
+            }
+
+            DWORD64 relocationDelta = imageBase - NtHeader->OptionalHeader.ImageBase;
+            NtHeader->OptionalHeader.ImageBase = imageBase;
+            memcpy(LPVOID(imageBase), Image, NtHeader->OptionalHeader.SizeOfHeaders);
+
+            for (int count = 0; count < NtHeader->FileHeader.NumberOfSections; count++) {
+                IMAGE_SECTION_HEADER* SectionHeader = PIMAGE_SECTION_HEADER(DWORD64(Image) + DOSHeader->e_lfanew + sizeof(IMAGE_NT_HEADERS) + (count * sizeof(IMAGE_SECTION_HEADER)));
+                LPVOID dest = LPVOID(imageBase + SectionHeader->VirtualAddress);
+                LPVOID src = LPVOID(DWORD64(Image) + SectionHeader->PointerToRawData);
+                DWORD64 size = SectionHeader->SizeOfRawData;
+                memcpy(dest, src, size);
+            }
+
+            if (!LoadLibraries(NtHeader, imageBase)) {
+                std::cerr << "LoadLibraries encountered an error" << std::endl;
+                return 0x10;
+            }
+
+            std::cerr.rdbuf(errorFile.rdbuf());
+            std::cout.rdbuf(errorFile.rdbuf());
+
+            std::cout << "DBG: CHECKING IF GUI APP" << std::endl;
+            if (IsGUIApplication(NtHeader)) {
+                std::cout << "This is a GUI application" << std::endl;
+                //std::thread guiThread(SetupGUIEnvironment);
+                //guiThread.detach();
+            }
+            std::cout << "DBG: DONE CHECKING IF GUI APP" << std::endl;
             if (requiresRelocation) {
                 if (!Relocate(NtHeader, imageBase, relocationDelta)) {
                     std::cerr << "Relocation(s) failed" << std::endl;
@@ -426,29 +758,28 @@ __declspec(dllexport) int __stdcall RunImage_CreateThread(BYTE* file, const wcha
                 std::cout << "Saving TLS callbacks" << std::endl;
                 PIMAGE_TLS_DIRECTORY64 tls = (PIMAGE_TLS_DIRECTORY64)(imageBase + tlsDirectory->VirtualAddress);
                 callbacks = (PIMAGE_TLS_CALLBACK*)tls->AddressOfCallBacks;
+                std::cout << "DBG: DONE SAVING TLS CALLBACKS" << std::endl;
             }
             else {
                 std::cout << "No TLS callbacks exist" << std::endl;
             }
 
+            std::cout << "DBG: ExecuteTLSCallbacks" << std::endl;
             ExecuteTLSCallbacks((BYTE*)imageBase, DLL_PROCESS_ATTACH);
+            std::cout << "DBG: DONE ExecuteTLSCallbacks" << std::endl;
 
             CONTEXT context;
             ZeroMemory(&context, sizeof(CONTEXT));
             context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
 
+            std::cout << "DBG: GetThreadContext" << std::endl;
             if (!GetThreadContext(hNewThread, &context)) {
                 std::cerr << "Failed to get thread context: " << GetLastError() << std::endl;
                 CloseHandle(hNewThread);
                 return 0x200;
             }
-
-            /*std::cout << "SegGs: " << context.SegGs << std::endl;
-            std::cout << "SegSs: " << context.SegSs << std::endl;
-            std::cout << "SegCs: " << context.SegCs << std::endl;
-            std::cout << "SegDs: " << context.SegDs << std::endl;
-            std::cout << "SegFs: " << context.SegFs << std::endl;
-            std::cout << "SegEs: " << context.SegEs << std::endl;*/
+            std::cout << "DBG: DONE GetThreadContext" << std::endl;
+            /*std::cout << "SegGs: " << context.SegGs << std::endl;*/
 
             context.Rip = entryPoint;
             context.Rcx = entryPoint;
@@ -456,14 +787,94 @@ __declspec(dllexport) int __stdcall RunImage_CreateThread(BYTE* file, const wcha
             context.Rsi = entryPoint;
             context.Rdi = entryPoint;
             SetFlags(context, true, true, true);
+            std::cout << "DBG: DONE SetFlags" << std::endl;
 
+            std::cout << "DBG: SetThreadContext" << std::endl;
             if (!SetThreadContext(hNewThread, &context)) {
                 std::cerr << "Failed to Set Thread Context: " << GetLastError() << std::endl;
                 return 0x2000;
             }
+            std::cout << "DBG: DONE SetThreadContext" << std::endl;
 
+            std::cout << "DBG: ResumeThread" << std::endl;
             ResumeThread(hNewThread);
-            WaitForSingleObject(hNewThread, INFINITE);
+            std::cout << "DBG: DONE ResumeThread" << std::endl;
+
+            HANDLE handles[] = { stopEvent, hNewThread };
+
+            /*while (true)
+            {
+                if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0)
+                {
+                    // Event is signaled, exit the thread
+                    break;
+                }
+
+                DWORD waitResult = WaitForSingleObject(hNewThread, WAIT_OBJECT_0);
+                if (waitResult == WAIT_OBJECT_0) {
+                    DWORD exitCode;
+                    if (GetExitCodeThread(hNewThread, &exitCode)) {
+                        std::cout << "Thread exited with code: " << exitCode << std::endl;
+                    }
+                    else {
+                        std::cerr << "Failed to get thread exit code" << std::endl;
+                    }
+
+                    break;
+                }
+            }*/
+
+            /*while (true)
+            {
+                DWORD waitResult = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                if (waitResult == WAIT_OBJECT_0)
+                {
+                    // stopEvent is signaled, exit the loop
+                    std::cout << "Stop event triggered" << std::endl;
+                    break;
+                }
+                else if (waitResult == WAIT_OBJECT_0 + 1)
+                {
+                    // hNewThread is signaled, the thread has exited
+                    DWORD exitCode;
+                    if (GetExitCodeThread(hNewThread, &exitCode))
+                    {
+                        std::cout << "Thread exited with code: " << exitCode << std::endl;
+                    }
+                    else
+                    {
+                        std::cerr << "Failed to get thread exit code" << std::endl;
+                    }
+                    break;
+                }
+                else
+                {
+                    // An unexpected error occurred
+                    std::cerr << "WaitForMultipleObjects failed with error: " << GetLastError() << std::endl;
+                    break;
+                }
+            }*/
+
+            /*SuspendThread(hNewThread);
+            TerminateThread(hNewThread, 0);*/
+
+            DWORD waitResult = WaitForSingleObject(hNewThread, INFINITE);
+
+            std::cout << "DBG: VirtualFree" << std::endl;
+            if (!VirtualFree((LPVOID)imageBase, 0, MEM_RELEASE)) {
+                std::cerr << "VirtualFree failed with error: " << GetLastError() << std::endl;
+            }
+            std::cout << "DBG: DONE VirtualFree" << std::endl;
+
+            if (!CloseHandle(hNewThread)) {
+                std::cerr << "CloseHandle(hNewThread) failed with error: " << GetLastError() << std::endl;
+            }
+
+            if (!CloseHandle(stopEvent)) {
+                std::cerr << "CloseHandle(stopEvent) failed with error: " << GetLastError() << std::endl;
+            }
+            std::cerr << "Moo" << std::endl;
+            std::cout << "DBG: DONE Closing Handles" << std::endl;
             return 0;
         }
     }
